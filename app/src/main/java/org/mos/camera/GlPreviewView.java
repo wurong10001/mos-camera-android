@@ -1,6 +1,7 @@
 package org.mos.camera;
 
 import android.content.Context;
+import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
 import android.opengl.GLES11Ext;
 import android.opengl.GLES20;
@@ -40,7 +41,11 @@ public class GlPreviewView extends GLSurfaceView implements Preview.SurfaceProvi
     @Override
     public void onSurfaceRequested(SurfaceRequest request) {
         request.setTransformationInfoListener(mainExecutor,
-                info -> renderer.setRotationDegrees(info.getRotationDegrees()));
+                info -> renderer.setTransformationInfo(
+                        info.getCropRect(),
+                        info.getRotationDegrees(),
+                        info.hasCameraTransform(),
+                        info.isMirroring()));
         queueEvent(() -> renderer.provideSurface(request));
     }
 
@@ -84,6 +89,10 @@ public class GlPreviewView extends GLSurfaceView implements Preview.SurfaceProvi
         private final FloatBuffer texCoordBuffer = floatBuffer(TEX_COORDS);
         private final float[] surfaceTextureMatrix = new float[16];
         private final float[] rotationMatrix = new float[16];
+        private final float[] cropMatrix = new float[16];
+        private final float[] mirrorMatrix = new float[16];
+        private final float[] scratchMatrix = new float[16];
+        private final float[] scratchMatrix2 = new float[16];
         private final float[] textureMatrix = new float[16];
         private final float[] colorMatrix = new float[16];
         private final float[] colorOffset = new float[4];
@@ -91,6 +100,11 @@ public class GlPreviewView extends GLSurfaceView implements Preview.SurfaceProvi
         private SurfaceRequest activeRequest;
         private Surface cameraSurface;
         private SurfaceTexture surfaceTexture;
+        private Rect cropRect;
+        private int bufferWidth;
+        private int bufferHeight;
+        private int viewWidth;
+        private int viewHeight;
         private int textureId;
         private int program;
         private int positionLocation;
@@ -104,6 +118,9 @@ public class GlPreviewView extends GLSurfaceView implements Preview.SurfaceProvi
         private float contrast;
         private float saturation = 1f;
         private int rotationDegrees;
+        private boolean hasCameraTransform;
+        private boolean mirroring;
+        private String loggedGeometry = "";
 
         PreviewRenderer(GlPreviewView view, Executor resultExecutor) {
             this.view = view;
@@ -145,7 +162,10 @@ public class GlPreviewView extends GLSurfaceView implements Preview.SurfaceProvi
 
         @Override
         public void onSurfaceChanged(GL10 gl, int width, int height) {
+            viewWidth = width;
+            viewHeight = height;
             GLES20.glViewport(0, 0, width, height);
+            view.requestRender();
         }
 
         @Override
@@ -159,13 +179,7 @@ public class GlPreviewView extends GLSurfaceView implements Preview.SurfaceProvi
                 frameAvailable = false;
             }
 
-            surfaceTexture.getTransformMatrix(surfaceTextureMatrix);
-            Matrix.setIdentityM(rotationMatrix, 0);
-            Matrix.translateM(rotationMatrix, 0, 0.5f, 0.5f, 0f);
-            Matrix.rotateM(rotationMatrix, 0, rotationDegrees, 0f, 0f, 1f);
-            Matrix.translateM(rotationMatrix, 0, -0.5f, -0.5f, 0f);
-            Matrix.multiplyMM(textureMatrix, 0, surfaceTextureMatrix, 0,
-                    rotationMatrix, 0);
+            updateTextureMatrix();
             updateColorMatrix();
 
             GLES20.glUseProgram(program);
@@ -208,9 +222,16 @@ public class GlPreviewView extends GLSurfaceView implements Preview.SurfaceProvi
             provideSurfaceNow(request);
         }
 
-        void setRotationDegrees(int degrees) {
-            view.queueEvent(() -> rotationDegrees = degrees);
-            view.requestRender();
+        void setTransformationInfo(Rect rect, int degrees, boolean cameraTransform,
+                                   boolean mirrored) {
+            final Rect safeRect = rect == null ? null : new Rect(rect);
+            view.queueEvent(() -> {
+                cropRect = safeRect;
+                rotationDegrees = degrees;
+                hasCameraTransform = cameraTransform;
+                mirroring = mirrored;
+                view.requestRender();
+            });
         }
 
         void setColorAdjustments(float exposureValue, float contrastValue,
@@ -222,8 +243,8 @@ public class GlPreviewView extends GLSurfaceView implements Preview.SurfaceProvi
                 exposure = safeExposure;
                 contrast = safeContrast;
                 saturation = safeSaturation;
+                view.requestRender();
             });
-            view.requestRender();
         }
 
         private void providePendingSurface() {
@@ -236,7 +257,9 @@ public class GlPreviewView extends GLSurfaceView implements Preview.SurfaceProvi
 
         private void provideSurfaceNow(SurfaceRequest request) {
             android.util.Size resolution = request.getResolution();
-            surfaceTexture.setDefaultBufferSize(resolution.getWidth(), resolution.getHeight());
+            bufferWidth = resolution.getWidth();
+            bufferHeight = resolution.getHeight();
+            surfaceTexture.setDefaultBufferSize(bufferWidth, bufferHeight);
             cameraSurface = new Surface(surfaceTexture);
             activeRequest = request;
             Surface providedSurface = cameraSurface;
@@ -245,8 +268,8 @@ public class GlPreviewView extends GLSurfaceView implements Preview.SurfaceProvi
                         != SurfaceRequest.Result.RESULT_SURFACE_USED_SUCCESSFULLY) {
                     Log.w(TAG, "CameraX surface result: " + result.getResultCode());
                 }
-                providedSurface.release();
                 view.queueEvent(() -> {
+                    providedSurface.release();
                     if (activeRequest == request) {
                         activeRequest = null;
                         cameraSurface = null;
@@ -254,6 +277,93 @@ public class GlPreviewView extends GLSurfaceView implements Preview.SurfaceProvi
                     }
                 });
             });
+        }
+
+        /**
+         * Builds the texture matrix so the preview keeps its aspect ratio.
+         *
+         * <p>The texture matrix from {@link SurfaceTexture} already contains the crop,
+         * rotation and mirroring CameraX applies to the camera buffer (see
+         * {@link SurfaceRequest#hasCameraTransform()}). What it cannot know is the size
+         * of the view, so the corrections applied here are a center-crop that maps the
+         * view rectangle onto the largest centered part of the image with the same
+         * aspect ratio (otherwise the frame is stretched) and the vertical flip handled
+         * by {@link #updateTextureMatrix()} below.
+         */
+        private void updateTextureMatrix() {
+            surfaceTexture.getTransformMatrix(surfaceTextureMatrix);
+
+            float imageWidth = cropRect != null && cropRect.width() > 0
+                    ? cropRect.width() : bufferWidth;
+            float imageHeight = cropRect != null && cropRect.height() > 0
+                    ? cropRect.height() : bufferHeight;
+            // A 90/270 degree rotation swaps the axes, so compare the view against the
+            // oriented image aspect ratio. The rotation can come from the texture matrix
+            // or from the fallback rotation applied further down.
+            boolean swappedByTexture = Math.abs(surfaceTextureMatrix[0]) < 0.5f;
+            boolean rotatedByFallback = !hasCameraTransform
+                    && ((rotationDegrees % 180) + 180) % 180 != 0;
+            boolean axisSwapped = swappedByTexture != rotatedByFallback;
+            float imageAspect = axisSwapped
+                    ? imageHeight / imageWidth
+                    : imageWidth / imageHeight;
+
+            float scaleX = 1f;
+            float scaleY = 1f;
+            if (viewWidth > 0 && viewHeight > 0 && imageAspect > 0f
+                    && !Float.isInfinite(imageAspect) && !Float.isNaN(imageAspect)) {
+                float viewAspect = (float) viewWidth / viewHeight;
+                if (imageAspect > viewAspect) {
+                    scaleX = viewAspect / imageAspect;
+                } else if (imageAspect < viewAspect) {
+                    scaleY = imageAspect / viewAspect;
+                }
+            }
+
+            // The negative Y scale flips the frame vertically. CameraX bakes the
+            // camera transform into the texture matrix on this path, and the resulting
+            // matrix no longer carries the vertical flip that TEX_COORDS assumes, so the
+            // image comes out upside down without it.
+            Matrix.setIdentityM(cropMatrix, 0);
+            Matrix.translateM(cropMatrix, 0, 0.5f, 0.5f, 0f);
+            Matrix.scaleM(cropMatrix, 0, scaleX, -scaleY, 1f);
+            Matrix.translateM(cropMatrix, 0, -0.5f, -0.5f, 0f);
+            Matrix.multiplyMM(textureMatrix, 0, surfaceTextureMatrix, 0, cropMatrix, 0);
+
+            if (!hasCameraTransform) {
+                // Fallback for devices where CameraX does not bake the camera transform
+                // into the Surface: rotate by TransformationInfo#getRotationDegrees and
+                // mirror the front camera ourselves.
+                Matrix.setIdentityM(rotationMatrix, 0);
+                Matrix.translateM(rotationMatrix, 0, 0.5f, 0.5f, 0f);
+                Matrix.rotateM(rotationMatrix, 0, rotationDegrees, 0f, 0f, 1f);
+                Matrix.translateM(rotationMatrix, 0, -0.5f, -0.5f, 0f);
+
+                Matrix.setIdentityM(mirrorMatrix, 0);
+                if (mirroring) {
+                    Matrix.translateM(mirrorMatrix, 0, 0.5f, 0.5f, 0f);
+                    Matrix.scaleM(mirrorMatrix, 0, -1f, 1f, 1f);
+                    Matrix.translateM(mirrorMatrix, 0, -0.5f, -0.5f, 0f);
+                }
+
+                Matrix.multiplyMM(scratchMatrix, 0, rotationMatrix, 0,
+                        mirrorMatrix, 0);
+                Matrix.multiplyMM(scratchMatrix2, 0, textureMatrix, 0,
+                        scratchMatrix, 0);
+                System.arraycopy(scratchMatrix2, 0, textureMatrix, 0, 16);
+            }
+
+            String geometry = viewWidth + "x" + viewHeight + " view, "
+                    + bufferWidth + "x" + bufferHeight + " buffer, "
+                    + (cropRect == null ? "no crop" : cropRect.toShortString())
+                    + ", rotation " + rotationDegrees
+                    + ", cameraTransform " + hasCameraTransform
+                    + ", mirroring " + mirroring
+                    + ", scale " + scaleX + "x" + scaleY;
+            if (!geometry.equals(loggedGeometry)) {
+                loggedGeometry = geometry;
+                Log.d(TAG, geometry);
+            }
         }
 
         private void updateColorMatrix() {
