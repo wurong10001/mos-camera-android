@@ -25,6 +25,11 @@ import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
 
 public class GlPreviewView extends GLSurfaceView implements Preview.SurfaceProvider {
+    /** Delivers the Surface a plain Camera2 session should render into. */
+    public interface SurfaceCallback {
+        void onSurface(Surface surface);
+    }
+
     private final PreviewRenderer renderer;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Executor mainExecutor = command -> mainHandler.post(command);
@@ -51,6 +56,36 @@ public class GlPreviewView extends GLSurfaceView implements Preview.SurfaceProvi
 
     public void setColorAdjustments(float exposure, float contrast, float saturation) {
         renderer.setColorAdjustments(exposure, contrast, saturation);
+    }
+
+    /**
+     * Hands out a Surface backed by this view's SurfaceTexture for the Camera2 slow
+     * motion pipeline, which cannot go through {@link Preview.SurfaceProvider}.
+     *
+     * @param sensorOrientation orientation reported by the camera, used to keep the
+     *                          slow motion preview upright.
+     */
+    public void requestCameraTwoSurface(int width, int height, int sensorOrientation,
+                                        SurfaceCallback callback) {
+        int displayRotation = getDisplay() == null ? 0 : getDisplay().getRotation();
+        int rotation;
+        switch (displayRotation) {
+            case Surface.ROTATION_90:
+                rotation = (sensorOrientation - 90 + 360) % 360;
+                break;
+            case Surface.ROTATION_180:
+                rotation = (sensorOrientation - 180 + 360) % 360;
+                break;
+            case Surface.ROTATION_270:
+                rotation = (sensorOrientation - 270 + 360) % 360;
+                break;
+            default:
+                rotation = sensorOrientation % 360;
+                break;
+        }
+        final int resolvedRotation = rotation;
+        queueEvent(() -> renderer.createCameraTwoSurface(width, height, resolvedRotation,
+                surface -> mainHandler.post(() -> callback.onSurface(surface))));
     }
 
     private static final class PreviewRenderer implements GLSurfaceView.Renderer {
@@ -220,6 +255,31 @@ public class GlPreviewView extends GLSurfaceView implements Preview.SurfaceProvi
                 return;
             }
             provideSurfaceNow(request);
+        }
+
+        /**
+         * Creates the Surface the slow motion session renders into. Must run on the GL
+         * thread; the callback receives null when the GL context is not ready yet.
+         */
+        void createCameraTwoSurface(int width, int height, int degrees,
+                                    GlPreviewView.SurfaceCallback callback) {
+            if (surfaceTexture == null) {
+                callback.onSurface(null);
+                return;
+            }
+            if (cameraSurface != null) {
+                cameraSurface.release();
+            }
+            bufferWidth = width;
+            bufferHeight = height;
+            surfaceTexture.setDefaultBufferSize(width, height);
+            cameraSurface = new Surface(surfaceTexture);
+            cropRect = null;
+            hasCameraTransform = false;
+            rotationDegrees = degrees;
+            mirroring = false;
+            view.requestRender();
+            callback.onSurface(cameraSurface);
         }
 
         void setTransformationInfo(Rect rect, int degrees, boolean cameraTransform,

@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">MOS Camera</string>
+    <string name="slow_motion">慢动作</string>
 </resources>

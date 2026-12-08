@@ -1,5 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
-<org.mos.camera.GlPreviewView xmlns:android="http://schemas.android.com/apk/res/android"
-    android:id="@+id/camera_preview"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
-    android:layout_height="match_parent" />
+    android:layout_height="match_parent">
+
+    <org.mos.camera.GlPreviewView
+        android:id="@+id/camera_preview"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <Button
+        android:id="@+id/slow_motion_button"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|center_horizontal"
+        android:layout_marginBottom="32dp"
+        android:text="@string/slow_motion" />
+</FrameLayout>
